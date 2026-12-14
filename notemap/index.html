@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NoteMap</title>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.6/dist/purify.min.js"></script>
+<style type="text/tailwindcss">
+  .md ul { @apply list-disc ps-5; } .md ol { @apply list-decimal ps-5; } .md pre { @apply overflow-auto rounded-lg bg-zinc-100 p-3; } .md p { @apply my-2; }
+  .field { @apply w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 outline-none focus:border-zinc-400; }
+  .btn { @apply rounded-lg bg-zinc-900 px-4 py-2 text-white hover:bg-zinc-700 disabled:opacity-40; }
+  .link { @apply text-zinc-500 hover:text-zinc-900; }
+</style>
+</head>
+<body class="flex h-screen flex-col bg-white text-sm text-zinc-900 md:flex-row">
+<aside class="flex max-h-[45vh] flex-col gap-3 border-zinc-200 bg-zinc-50 p-4 md:max-h-none md:w-80 md:border-r">
+  <div class="flex items-center justify-between">
+    <b class="text-base">NoteMap</b>
+    <button id="add" class="link">+ Add folder</button>
+  </div>
+  <input id="filter" class="field" placeholder="Filter files">
+  <select id="mode" class="field"><option value="folder">By folder</option><option value="category">By category</option><option value="cluster">By topic</option></select>
+  <div id="list" class="min-h-0 flex-1 space-y-4 overflow-auto"></div>
+  <button id="sync" class="btn hidden"></button>
+</aside>
+<main class="flex min-h-0 min-w-0 flex-1 flex-col">
+  <header class="flex items-center gap-3 border-b border-zinc-200 p-3">
+    <span id="scope" class="min-w-0 flex-1 text-zinc-500"></span>
+    <select id="llm" class="field !w-72" aria-label="Chat model"></select>
+    <button id="newChat" class="link">New chat</button>
+    <button id="openSettings" class="link">Settings</button>
+  </header>
+  <div id="log" class="flex-1 overflow-auto p-4"><div id="messages" class="mx-auto max-w-2xl space-y-4"></div></div>
+  <div class="mx-auto w-full max-w-2xl space-y-2 p-4">
+    <p id="status" class="text-zinc-500" role="status"></p>
+    <div id="chips" class="flex max-h-20 flex-wrap gap-1 overflow-auto"></div>
+    <form id="chat" class="flex gap-2"><textarea id="message" dir="auto" rows="2" class="field resize-none" placeholder="Ask your notes (Shift+Enter for a new line)" required></textarea><button id="send" class="btn">Send</button></form>
+  </div>
+</main>
+
+<dialog id="preview" class="w-[40rem] max-w-[95vw] space-y-3 rounded-xl p-6 backdrop:bg-zinc-900/30">
+  <form method="dialog" class="flex justify-between gap-3"><b id="title" class="break-all"></b><button class="link">Close</button></form>
+  <pre id="text" dir="auto" class="my-3 max-h-80 overflow-auto whitespace-pre-wrap font-sans"></pre>
+  <div id="similar"></div>
+  <button id="ignore" class="mt-3 text-red-600">Ignore this file</button>
+</dialog>
+
+<dialog id="settings" class="w-96 max-w-[95vw] rounded-xl p-6 backdrop:bg-zinc-900/30">
+  <form id="settingsForm" class="space-y-3">
+    <label class="block">LLM server (OpenAI-compatible)<input id="base_url" type="url" class="field" required></label>
+    <label class="block">API key<input id="api_key" type="password" class="field"></label>
+    <details class="space-y-3"><summary class="link cursor-pointer">Advanced</summary>
+      <label class="block">Embedding model<input id="model" class="field" required></label>
+      <label class="block">Categories, one per line<textarea id="categories" rows="5" dir="auto" class="field"></textarea></label>
+      <label class="block">Topics (0 = automatic)<input id="clusters" type="number" min="0" max="30" class="field" required></label>
+      <label class="block">Minimum category score<input id="min_confidence" type="number" min="0" max="1" step="0.05" class="field" required></label>
+      <label class="block">Context size (characters)<input id="context_chars" type="number" min="1000" step="1000" class="field" required></label>
+      <label class="block">Ignore (names, patterns or full paths)<textarea id="ignore_list" rows="5" class="field"></textarea></label>
+    </details>
+    <div class="flex justify-end gap-3"><button type="button" class="link" onclick="settings.close()">Cancel</button><button class="btn">Save</button></div>
+  </form>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+const USER_STYLE = 'ml-auto w-fit max-w-[85%] rounded-2xl bg-zinc-100 px-4 py-2';
+
+let folders = [];
+let files = [];
+let groups = [];
+let config = {};
+let chatHistory = [];
+let approvedServer = '';
+const selected = new Set();  // paths plugged into the chat
+
+
+// ---------- helpers ----------
+
+function el(tag, text = '', cls = '', props = {}) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = cls;
+  return Object.assign(node, props);
+}
+
+async function api(url, method = 'GET', body) {
+  const res = await fetch('/api/' + url, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({ detail: 'Server error, see the terminal' }));
+  if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Invalid input');
+  return data;
+}
+
+// wraps an event handler so errors show in the status line
+function run(fn) {
+  return async e => {
+    e?.preventDefault();
+    try { await fn(); } catch (err) { say(err.message); }
+  };
+}
+
+const say = text => $('status').textContent = text;
+const fileName = path => path.split(/[\\/]/).filter(Boolean).pop() || path;
+const query = path => '?path=' + encodeURIComponent(path);
+const isSynced = path => files.some(f => f.path === path && f.status === 'indexed');
+const lines = id => $(id).value.split('\n').map(line => line.trim()).filter(Boolean);
+
+// "/a/notes" should not match files in "/a/notes2"
+function isInside(path, folder) {
+  if (!path.startsWith(folder)) return false;
+  return /[\\/]/.test(folder.slice(-1) + path[folder.length]);
+}
+
+
+// ---------- sidebar ----------
+
+async function refresh() {
+  folders = await api('folders');
+  files = await api('files');
+
+  for (const path of selected) {
+    if (!isSynced(path)) selected.delete(path);
+  }
+
+  const pending = files.filter(f => f.status !== 'indexed').length;
+  $('sync').textContent = `Sync ${pending} file${pending === 1 ? '' : 's'}`;
+  $('sync').classList.toggle('hidden', !pending);
+  await regroup();
+}
+
+async function regroup() {
+  const mode = $('mode').value;
+  if (mode === 'folder') {
+    groups = folders.map(folder => ({
+      name: fileName(folder),
+      folder,
+      files: files.filter(f => isInside(f.path, folder)),
+    }));
+  } else {
+    groups = await api('groups?mode=' + mode);
+    const rest = files.filter(f => f.status !== 'indexed');
+    if (rest.length) groups.push({ name: 'Not synced yet', files: rest });
+  }
+  render();
+}
+
+function render() {
+  $('list').replaceChildren(...groups.map(groupBox));
+  if (!folders.length) $('list').textContent = 'Add a folder to begin.';
+  renderChips();
+}
+
+// tick or untick some files at once
+function select(paths, on) {
+  for (const path of paths) {
+    if (on) selected.add(path);
+    else selected.delete(path);
+  }
+  render();
+}
+
+function groupBox(group) {
+  const ready = group.files.map(f => f.path).filter(isSynced);
+
+  const all = el('input', '', '', { type: 'checkbox', disabled: !ready.length });
+  all.checked = ready.length > 0 && ready.every(path => selected.has(path));
+  all.onchange = () => select(ready, all.checked);
+
+  const head = el('label', '', 'flex items-center gap-2 font-medium text-zinc-400');
+  head.append(all, el('span', group.name, 'flex-1 truncate', { dir: 'auto' }));
+  if (group.folder) {
+    head.append(el('button', '×', 'link', { title: 'Remove folder', onclick: run(() => removeFolder(group.folder)) }));
+  }
+
+  const term = $('filter').value.toLowerCase();
+  const shown = group.files.filter(f => f.path.toLowerCase().includes(term));
+
+  const box = el('div', '', 'space-y-1');
+  box.append(head, ...shown.map(f => fileRow(f.path)));
+  return box;
+}
+
+function fileRow(path) {
+  const ready = isSynced(path);
+
+  const check = el('input', '', '', { type: 'checkbox', disabled: !ready });
+  check.checked = selected.has(path);
+  check.onchange = () => select([path], check.checked);
+
+  const label = el('button', fileName(path), 'truncate text-left ' + (ready ? '' : 'text-zinc-400'), {
+    title: ready ? path : 'Not synced: ' + path,
+    onclick: run(() => preview(path)),
+  });
+
+  const row = el('div', '', 'flex items-center gap-2');
+  row.append(check, label);
+  return row;
+}
+
+function renderChips() {
+  const chips = [...selected].map(path =>
+    el('button', fileName(path) + ' ×', 'rounded-full bg-zinc-100 px-3 py-1', {
+      title: 'Unplug ' + path,
+      onclick: () => select([path], false),
+    }));
+  if (selected.size) {
+    chips.push(el('button', 'Clear all', 'link px-2', { onclick: () => select([...selected], false) }));
+  }
+  $('chips').replaceChildren(...chips);
+  $('scope').textContent = selected.size ? `Asking ${selected.size} selected file(s)` : 'Asking all synced files';
+}
+
+async function addFolder() {
+  // fall back to typing the path if there is no folder dialog
+  const path = await api('pick', 'POST', {}).then(r => r.path, () => prompt('Folder path'));
+  if (!path) return;
+  await api('folders', 'POST', { path });
+  await refresh();
+}
+
+async function removeFolder(folder) {
+  await api('folders' + query(folder), 'DELETE');
+  await refresh();
+}
+
+// one file at a time, so one bad file doesn't stop the rest
+async function sync() {
+  const pending = files.filter(f => f.status !== 'indexed');
+  const failed = [];
+  $('sync').disabled = true;
+
+  for (const [i, f] of pending.entries()) {
+    say(`Syncing ${i + 1}/${pending.length}: ${fileName(f.path)}`);
+    try {
+      await api('index', 'POST', { path: f.path });
+    } catch (err) {
+      failed.push(`${fileName(f.path)}: ${err.message}`);
+    }
+  }
+
+  $('sync').disabled = false;
+  await refresh();
+  say(failed.join(' · '));
+}
+
+
+// ---------- preview ----------
+
+async function preview(path) {
+  if (!isSynced(path)) return say('Sync this file to preview it.');
+  const data = await api('file' + query(path));
+
+  $('title').textContent = fileName(path);
+  $('text').textContent = data.text;
+
+  const similar = data.similar.map(p => el('button', fileName(p), 'link block', { onclick: run(() => preview(p)) }));
+  $('similar').replaceChildren(el('b', 'Similar'), ...similar);
+
+  $('ignore').onclick = run(async () => {
+    await api('ignore', 'POST', { path });
+    selected.delete(path);
+    $('preview').close();
+    await refresh();
+  });
+  if (!$('preview').open) $('preview').showModal();
+}
+
+
+// ---------- chat ----------
+
+function scrollDown() {
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+function addQuestion(text) {
+  const node = el('div', '', USER_STYLE);
+  node.append(el('p', text, 'whitespace-pre-wrap', { dir: 'auto' }));
+  $('messages').append(node);
+  scrollDown();
+  return node;
+}
+
+function addAnswer(reply) {
+  const body = el('div', reply.answer, 'whitespace-pre-wrap', { dir: 'auto' });
+  if (window.marked && window.DOMPurify) {
+    // No images: a note could trick the model into leaking text through an image URL.
+    body.className = 'md';
+    body.innerHTML = DOMPurify.sanitize(marked.parse(reply.answer), { FORBID_TAGS: ['img', 'style', 'form'] });
+  }
+
+  const node = el('div', '', 'space-y-2');
+  node.append(body);
+  if (reply.sources.length) {
+    const how = reply.mode === 'full' ? 'Read the whole file(s)' : 'Found by search';
+    node.append(el('p', how, 'text-zinc-400'), ...reply.sources.map(sourceBox));
+  }
+  $('messages').append(node);
+  scrollDown();
+}
+
+function sourceBox(source, i) {
+  const box = el('details', '', 'text-zinc-500');
+  box.append(
+    el('summary', `[${i + 1}] ${fileName(source.path)}`, 'cursor-pointer'),
+    el('p', source.text, 'whitespace-pre-wrap border-l-2 pl-3', { dir: 'auto' }),
+  );
+  return box;
+}
+
+async function ask() {
+  const message = $('message').value.trim();
+  const model = $('llm').value;
+  if (!message || $('send').disabled) return;
+  if (!model) throw new Error('No chat model. Start your LLM server or check Settings.');
+
+  // ask once before notes leave this machine
+  if (!config.local && approvedServer !== config.base_url) {
+    if (!confirm(`Parts of your notes will be sent to ${config.base_url}. Continue?`)) return;
+    approvedServer = config.base_url;
+  }
+
+  const question = addQuestion(message);
+  $('send').disabled = true;
+  say('Thinking…');
+  try {
+    const reply = await api('chat', 'POST', {
+      message,
+      model,
+      history: chatHistory,
+      paths: [...selected],
+      allow_remote: !config.local,
+    });
+    chatHistory.push({ role: 'user', content: message }, { role: 'assistant', content: reply.answer });
+    addAnswer(reply);
+    $('message').value = '';
+    say('');
+  } catch (err) {
+    question.remove();  // the text stays in the box, so you can retry
+    throw err;
+  } finally {
+    $('send').disabled = false;
+  }
+}
+
+function newChat() {
+  chatHistory = [];
+  $('messages').replaceChildren();
+  say('');
+}
+
+
+// ---------- settings ----------
+
+async function loadModels() {
+  config = await api('settings');
+  $('llm').replaceChildren();
+  const ids = await api('models');
+  $('llm').replaceChildren(...ids.map(id => el('option', id, '', { value: id })));
+
+  const last = localStorage.getItem('llm');
+  if (ids.includes(last)) $('llm').value = last;
+}
+
+async function openSettings() {
+  config = await api('settings');
+  for (const key of ['base_url', 'model', 'clusters', 'min_confidence', 'context_chars']) {
+    $(key).value = config[key];
+  }
+  $('api_key').value = '';
+  $('api_key').placeholder = config.has_key ? 'Saved (leave empty to keep)' : 'Only if your server needs one';
+  $('categories').value = config.categories.join('\n');
+  $('ignore_list').value = config.ignore.join('\n');
+  $('settings').showModal();
+}
+
+async function saveSettings() {
+  await api('settings', 'PUT', {
+    base_url: $('base_url').value.trim(),
+    api_key: $('api_key').value,
+    model: $('model').value.trim(),
+    categories: lines('categories'),
+    clusters: +$('clusters').value,
+    min_confidence: +$('min_confidence').value,
+    context_chars: +$('context_chars').value,
+    ignore: lines('ignore_list'),
+  });
+  $('settings').close();
+  say('');
+  await refresh();
+  await loadModels();
+}
+
+
+// ---------- events ----------
+
+$('add').onclick = run(addFolder);
+$('sync').onclick = run(sync);
+$('filter').oninput = render;
+$('mode').onchange = run(regroup);
+$('llm').onchange = () => localStorage.setItem('llm', $('llm').value);
+$('chat').onsubmit = run(ask);
+$('newChat').onclick = newChat;
+$('openSettings').onclick = run(openSettings);
+$('settingsForm').onsubmit = run(saveSettings);
+
+// Enter sends, Shift+Enter makes a new line
+$('message').onkeydown = e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $('chat').requestSubmit();
+  }
+};
+
+run(async () => {
+  await refresh();
+  await loadModels();
+})();
+</script>
+</body>
+</html>
